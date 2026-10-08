@@ -2308,7 +2308,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
           axum::http::Method::DELETE,
           axum::http::Method::OPTIONS,
         ])
-        .allow_headers(Any),
+        .allow_headers(Any)
+        // Let browsers cache the preflight responses for a day (capped by
+        // browsers, e.g. 2 hours for Chromium)
+        .max_age(std::time::Duration::from_secs(24 * 60 * 60)),
     );
   }
 
