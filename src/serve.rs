@@ -32,7 +32,10 @@ extern crate simplelog;
 use axum::{
   body::{Body, Bytes},
   extract::{rejection::JsonRejection, Path, Request},
-  http::{header::ACCEPT, HeaderMap, StatusCode},
+  http::{
+    header::{ACCEPT, WARNING},
+    HeaderMap, HeaderValue, StatusCode,
+  },
   middleware::{self, Next},
   response::{IntoResponse, Response},
   routing::{delete, get, options, post},
@@ -739,11 +742,10 @@ async fn qido_response(
     }
     Ok(Some(_)) => (
       response_headers,
-      (
+      error_response(
         StatusCode::NOT_ACCEPTABLE,
         "Unsupported or missing accept header",
-      )
-        .into_response(),
+      ),
     ),
     Ok(None) => (response_headers, StatusCode::NOT_FOUND.into_response()),
     Err(e) => {
@@ -1073,11 +1075,10 @@ async fn get_metadata(
   )
   .is_none()
   {
-    return (
+    return error_response(
       StatusCode::NOT_ACCEPTABLE,
       "Unsupported or missing accept header",
-    )
-      .into_response();
+    );
   }
 
   let search_terms = uid_search_terms(study_uid, series_uid, instance_uid);
@@ -1332,6 +1333,17 @@ fn extract_frames(
   })
 }
 
+/// Error response with the message in the body and, as in PS3.18, in a Warning
+/// header so that it is visible even when the body is not read (e.g. the client
+/// aborts the request on the status)
+fn error_response(status: StatusCode, message: &str) -> Response {
+  let mut response = (status, message.to_string()).into_response();
+  if let Ok(warning) = HeaderValue::from_str(&format!("299 rdicom: {}", message)) {
+    response.headers_mut().insert(WARNING, warning);
+  }
+  response
+}
+
 /// Returns the media type of the parts if the client accepts the frames as stored.
 fn negotiate_frame_media_type(accepts: &[AcceptHeader], frames: &Frames) -> Option<String> {
   for accept in accepts {
@@ -1378,7 +1390,7 @@ async fn get_frames(
   headers: HeaderMap,
 ) -> Response {
   let Some(frame_numbers) = parse_frame_list(&frames) else {
-    return (StatusCode::BAD_REQUEST, "Invalid frame list").into_response();
+    return error_response(StatusCode::BAD_REQUEST, "Invalid frame list");
   };
 
   let search_terms = uid_search_terms(study_uid, series_uid, instance_uid);
@@ -1420,18 +1432,16 @@ async fn get_frames(
         entry.get("filepath"),
         message
       );
-      return (status, message).into_response();
+      return error_response(status, &message);
     }
   };
   let Some(part_type) = negotiate_frame_media_type(&parse_accept_header(&headers), &frames) else {
-    return (
-      StatusCode::NOT_ACCEPTABLE,
-      format!(
-        "Frames are only available as {} (transfer syntax {})",
-        frames.media_type, frames.transfer_syntax
-      ),
-    )
-      .into_response();
+    let message = format!(
+      "Frames are only available as {} (transfer syntax {})",
+      frames.media_type, frames.transfer_syntax
+    );
+    tracing::warn!("{} (accept: {:?})", message, headers.get(ACCEPT));
+    return error_response(StatusCode::NOT_ACCEPTABLE, &message);
   };
 
   multipart_response(&part_type, &frames)
@@ -1584,7 +1594,7 @@ async fn get_bulkdata(
     .flatten()
     .map(|tag| ((tag >> 16) as u16, tag as u16))
   else {
-    return (StatusCode::BAD_REQUEST, "Invalid tag").into_response();
+    return error_response(StatusCode::BAD_REQUEST, "Invalid tag");
   };
   let search_terms = uid_search_terms(Some(study_uid), Some(series_uid), Some(instance_uid));
 
@@ -1603,19 +1613,17 @@ async fn get_bulkdata(
           message
         );
       }
-      return (status, message).into_response();
+      return error_response(status, &message);
     }
   };
   let Some(part_type) = negotiate_frame_media_type(&parse_accept_header(&headers), &bulkdata)
   else {
-    return (
-      StatusCode::NOT_ACCEPTABLE,
-      format!(
-        "Bulk data is only available as {} (transfer syntax {})",
-        bulkdata.media_type, bulkdata.transfer_syntax
-      ),
-    )
-      .into_response();
+    let message = format!(
+      "Bulk data is only available as {} (transfer syntax {})",
+      bulkdata.media_type, bulkdata.transfer_syntax
+    );
+    tracing::warn!("{} (accept: {:?})", message, headers.get(ACCEPT));
+    return error_response(StatusCode::NOT_ACCEPTABLE, &message);
   };
   multipart_response(&part_type, &bulkdata)
 }
@@ -2309,6 +2317,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
           axum::http::Method::OPTIONS,
         ])
         .allow_headers(Any)
+        // Let clients read the error messages
+        .expose_headers([WARNING])
         // Let browsers cache the preflight responses for a day (capped by
         // browsers, e.g. 2 hours for Chromium)
         .max_age(std::time::Duration::from_secs(24 * 60 * 60)),
