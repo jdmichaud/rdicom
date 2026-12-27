@@ -118,6 +118,12 @@ or from cargo:
 cargo run --bin serve -- --sqlfile base.db /path/to/DICOM
 ```
 
+During development, pass `--fail-on-unindexed-search` to return HTTP 400 when
+a search filter or an `includefield` value is missing from the SQLite index.
+For example, `/studies?includefield=StudyID,StudyDescription` reports
+`StudyDescription` if only `StudyID` is indexed. By default, `serve` ignores
+unindexed filters and tries to read missing include fields from DICOM files.
+
 The default configuration can be printed with `serve --print-output`. You can
 redirect the output to a file, tweak it and then use it with
 `serve --config myconfig.json`.

@@ -31,8 +31,8 @@ extern crate simplelog;
 
 use axum::{
   body::{Body, Bytes},
-  extract::{rejection::JsonRejection, Path, Request},
-  http::{header::ACCEPT, HeaderMap, StatusCode},
+  extract::{rejection::JsonRejection, FromRequestParts, Path, Query, Request},
+  http::{header::ACCEPT, request::Parts, HeaderMap, StatusCode},
   middleware::{self, Next},
   response::{IntoResponse, Response},
   routing::{delete, get, options, post},
@@ -47,7 +47,7 @@ use serde::Serializer;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use sqlite::{Connection, ConnectionThreadSafe};
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
 use std::env;
 use std::error::Error;
@@ -141,6 +141,9 @@ struct Opt {
   /// DICOM files root path (root path provided to the scan tool)
   #[arg(short = 'd', long)]
   dcmpath: String,
+  /// Reject searches that match or include fields missing from the index
+  #[arg(long)]
+  fail_on_unindexed_search: bool,
   /// Add some logs on the console
   #[arg(short, long)]
   verbose: bool,
@@ -282,6 +285,41 @@ struct QidoQueryParameters {
   // additional query params
   #[serde(flatten)]
   matches: HashMap<MatchKey, String>,
+}
+
+impl QidoQueryParameters {
+  fn unindexed_field(&self, fields: &HashSet<String>) -> Option<&str> {
+    for key in self.matches.keys() {
+      if !fields.contains(key.0.name) {
+        return Some(key.0.name);
+      }
+    }
+    for field in self.includefield.iter().flatten() {
+      if !Tag::try_from(field).is_ok_and(|tag| fields.contains(tag.name)) {
+        return Some(field);
+      }
+    }
+    None
+  }
+}
+
+impl FromRequestParts<Arc<AppState>> for QidoQueryParameters {
+  type Rejection = Response;
+
+  async fn from_request_parts(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, Response> {
+    let Query(mut params) = Query::<Self>::from_request_parts(parts, state)
+      .await
+      .map_err(IntoResponse::into_response)?;
+    if let Some(fields) = &state.strict_search_fields {
+      if let Some(field) = params.unindexed_field(fields) {
+        let message = format!("Field {field} is not indexed");
+        return Err((StatusCode::BAD_REQUEST, message).into_response());
+      }
+      // SELECT * already returns all requested fields, even when specified by tag number.
+      params.includefield = None;
+    }
+    Ok(params)
+  }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -666,7 +704,7 @@ fn uid_search_terms(
 #[axum_macros::debug_handler]
 async fn get_studies(
   axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-  params: axum::extract::Query<QidoQueryParameters>,
+  params: QidoQueryParameters,
   Path(SearchTerms {
     instance_uid,
     study_uid,
@@ -736,7 +774,7 @@ async fn get_studies(
 #[axum_macros::debug_handler]
 async fn get_series(
   axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-  params: axum::extract::Query<QidoQueryParameters>,
+  params: QidoQueryParameters,
   Path(SearchTerms {
     instance_uid,
     study_uid,
@@ -805,7 +843,7 @@ async fn get_series(
 #[axum_macros::debug_handler]
 async fn get_instances(
   axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-  params: axum::extract::Query<QidoQueryParameters>,
+  params: QidoQueryParameters,
   Path(SearchTerms {
     instance_uid,
     study_uid,
@@ -1848,6 +1886,7 @@ fn get_accept_formats(headers: HeaderMap) -> Vec<String> {
 }
 
 struct AppState {
+  strict_search_fields: Option<HashSet<String>>,
   // TODO: Rework index_store so that we do not need an Arc Mutex here
   connection: Arc<Mutex<ConnectionThreadSafe>>,
   index_store: Arc<Mutex<SqlIndexStoreWithMutex>>,
@@ -2009,6 +2048,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
   // Check the the status of the database and the option are coherent.
   let (indexable_fields, connection) = check_db(&opt, &config)?;
+  // An existing database may have been built with a different configuration.
+  let strict_search_fields = if opt.fail_on_unindexed_search {
+    Some(get_indexed_fields(&connection)?.into_iter().collect())
+  } else {
+    None
+  };
   let connection = Arc::new(Mutex::new(connection));
   let index_store =
     SqlIndexStoreWithMutex::new(connection.clone(), &config.table_name, indexable_fields)?;
@@ -2028,6 +2073,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
   let prefix = opt.prefix.unwrap_or("".to_string());
 
   let app_state = AppState {
+    strict_search_fields,
     connection: connection,
     index_store: Arc::new(Mutex::new(index_store)),
     instance_factory: instance_factory,
@@ -2175,4 +2221,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
   axum::serve(listener, app).await.unwrap();
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn search(uri: &str) -> QidoQueryParameters {
+    Query::try_from_uri(&uri.parse().unwrap()).unwrap().0
+  }
+
+  #[test]
+  fn checks_every_include_field_by_keyword_or_tag() {
+    let fields = HashSet::from(["StudyID".to_string(), "StudyInstanceUID".to_string()]);
+    let params = search("/studies?includefield=studyid,0020000D");
+    assert_eq!(params.unindexed_field(&fields), None);
+    let params = search("/studies?includefield=StudyID,StudyDescription");
+    assert_eq!(params.unindexed_field(&fields), Some("StudyDescription"));
+  }
+
+  #[test]
+  fn checks_search_filters_but_not_pagination() {
+    let fields = HashSet::from(["StudyID".to_string()]);
+    let params = search("/studies?StudyID=fixture&limit=1&offset=0");
+    assert_eq!(params.unindexed_field(&fields), None);
+    let params = search("/instances?Modality=fixture");
+    assert_eq!(params.unindexed_field(&fields), Some("Modality"));
+  }
 }
